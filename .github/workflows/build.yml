@@ -1,0 +1,233 @@
+name: Auto Clone & Build Standalone TurboWarp Suite
+
+on:
+  workflow_dispatch: # 手動実行ボタン
+  schedule:
+    - cron: '0 0 1 * *' # 毎月1日のUTC 0:00（日本時間 朝9:00）に自動実行
+
+permissions:
+  contents: write # Releasesにファイルを自動アップロードする権限
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout user repository (for custom extensions)
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install HTML inliner
+        run: npm install -g inliner
+
+      - name: Clone & Build TurboWarp Extensions Gallery
+        run: |
+          git clone --depth 1 https://github.com/TurboWarp/extensions.git tw-extensions
+          cd tw-extensions
+          npm ci
+          npm run build
+          cd ..
+          mkdir -p dist-standalone/extensions
+          cp -r tw-extensions/build/* dist-standalone/extensions/
+
+          # ユーザーリポジトリに extensions/ フォルダがあれば中身（.js, 画像, list.json等）をコピー
+          if [ -d "extensions" ]; then
+            cp -r extensions/* dist-standalone/extensions/ 2>/dev/null || true
+          fi
+
+          # extensions/list.json が未作成の場合はサンプルテンプレートを自動生成
+          if [ ! -f "dist-standalone/extensions/list.json" ]; then
+            cat << 'EOF' > dist-standalone/extensions/list.json
+          [
+            {
+              "name": "サンプル拡張機能（書き換えて利用）",
+              "id": "custom_sample_ext",
+              "js": "sample.js",
+              "icon": "sample.png",
+              "description": "デプロイ後にこの list.json を編集するだけで一覧が動的に変わります。"
+            }
+          ]
+          EOF
+          fi
+
+      - name: Clone & Build TurboWarp GUI with Dynamic list.json Loader
+        run: |
+          git clone --depth 1 https://github.com/TurboWarp/scratch-gui.git
+          cd scratch-gui
+          npm ci
+
+          # 1. デフォルトのTurboWarp拡張機能ギャラリーの参照先をローカルの ./extensions に向ける
+          find src -type f \( -name "*.js" -o -name "*.jsx" \) -exec sed -i 's|https://extensions.turbowarp.org|./extensions|g' {} +
+
+          # 2. ブラウザ起動時に ./extensions/list.json を動的フェッチし、
+          #    - 拡張機能一覧の先頭へリアルタイム追加（デフォルトのTurboWarp一覧はそのまま維持）
+          #    - 各 .js の先頭20行に "// Unsandboxed: true" があれば自動で Unsandboxed 許可リストへ動的登録
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+
+            // 動的ローダーモジュールを作成
+            const dynamicLoaderCode = `
+              const dynamicCustomExtensions = [];
+              const dynamicUnsandboxedUrls = new Set();
+              let loadPromise = null;
+
+              const resolveExtAssetUrl = (relPath) => {
+                if (!relPath) return null;
+                if (/^(https?:|data:|blob:)/i.test(relPath)) return relPath;
+                const clean = relPath.replace(/^\\.\\/extensions\\//, "").replace(/^\\//, "");
+                return new URL("./extensions/" + clean, window.location.href).href;
+              };
+
+              export const isDynamicUnsandboxed = (url) => {
+                if (!url) return false;
+                if (dynamicUnsandboxedUrls.has(url)) return true;
+                try {
+                  const normalized = new URL(url, window.location.href).href;
+                  return dynamicUnsandboxedUrls.has(normalized);
+                } catch (e) {
+                  return false;
+                }
+              };
+
+              export const getDynamicCustomExtensions = () => dynamicCustomExtensions;
+
+              export const refreshDynamicCustomExtensions = async () => {
+                try {
+                  const listUrl = new URL("./extensions/list.json", window.location.href).href;
+                  const res = await fetch(listUrl, { cache: "no-store" });
+                  if (!res.ok) return dynamicCustomExtensions;
+                  const items = await res.json();
+                  if (!Array.isArray(items)) return dynamicCustomExtensions;
+
+                  const parsed = [];
+                  for (let i = 0; i < items.length; i++) {
+                    const item = items[i];
+                    if (!item || !item.js) continue;
+                    const jsUrl = resolveExtAssetUrl(item.js);
+                    const iconUrl = resolveExtAssetUrl(item.icon || item.image);
+
+                    // 先頭20行のコメントを確認し、"// Unsandboxed: true" がある場合は動的許可リストへ追加
+                    try {
+                      const jsRes = await fetch(jsUrl, { cache: "no-store" });
+                      if (jsRes.ok) {
+                        const text = await jsRes.text();
+                        const header = text.split(/\\r?\\n/).slice(0, 20).join("\\n");
+                        if (/\\/\\/\\s*Unsandboxed\\s*:\\s*true/i.test(header)) {
+                          dynamicUnsandboxedUrls.add(jsUrl);
+                        }
+                      }
+                    } catch (e) {
+                      // ネットワーク・CORS制限時はスキップ
+                    }
+
+                    parsed.push({
+                      name: item.name || ("Custom Extension " + (i + 1)),
+                      extensionId: item.id || item.extensionId || ("custom_dyn_" + i),
+                      extensionURL: jsUrl,
+                      iconURL: iconUrl,
+                      description: item.description || "",
+                      featured: true,
+                      disabled: false,
+                      internetConnectionRequired: Boolean(item.internetConnectionRequired),
+                      bluetoothRequired: Boolean(item.bluetoothRequired)
+                    });
+                  }
+
+                  dynamicCustomExtensions.splice(0, dynamicCustomExtensions.length, ...parsed);
+                } catch (e) {
+                  // list.json が存在しない場合はデフォルト一覧のみ表示
+                }
+                return dynamicCustomExtensions;
+              };
+
+              export const initDynamicExtensions = () => {
+                if (!loadPromise) {
+                  loadPromise = refreshDynamicCustomExtensions();
+                }
+                return loadPromise;
+              };
+            `;
+            fs.writeFileSync("src/lib/dynamic-custom-extensions.js", dynamicLoaderCode);
+
+            // tw-security-manager.js に動的 Unsandboxed 判定をフック
+            const secManagerPath = path.resolve("src/lib/tw-security-manager.js");
+            if (fs.existsSync(secManagerPath)) {
+              let secContent = fs.readFileSync(secManagerPath, "utf8");
+              secContent = `import { isDynamicUnsandboxed } from "./dynamic-custom-extensions.js";\n` + secContent;
+              secContent = secContent.replace(
+                /(canLoadExtensionFromProject\s*\(\s*url\s*\)\s*\{)/,
+                `$1\n        if (isDynamicUnsandboxed(url)) return Promise.resolve(true);`
+              );
+              secContent = secContent.replace(
+                /(isTrustedExtension\s*\(\s*url\s*\)\s*\{)/,
+                `$1\n        if (isDynamicUnsandboxed(url)) return true;`
+              );
+              fs.writeFileSync(secManagerPath, secContent);
+            }
+
+            // extension-library.jsx に動的ロード結果をマージ（デフォルト一覧の前に挿入）
+            const extLibContainerPath = path.resolve("src/containers/extension-library.jsx");
+            if (fs.existsSync(extLibContainerPath)) {
+              let libContent = fs.readFileSync(extLibContainerPath, "utf8");
+              libContent = `import { initDynamicExtensions, getDynamicCustomExtensions, refreshDynamicCustomExtensions } from "../lib/dynamic-custom-extensions.js";\n` + libContent;
+              libContent = libContent.replace(
+                /extensionLibraryContent/g,
+                `[...getDynamicCustomExtensions(), ...extensionLibraryContent]`
+              );
+              // 二重置換になった import 行のみ元に戻す
+              libContent = libContent.replace(
+                /import\s+\[\.\.\.getDynamicCustomExtensions\(\),\s*\.\.\.extensionLibraryContent\]\s+from/,
+                `import extensionLibraryContent from`
+              );
+              // componentDidMount で初回読み込み＋開くたびに最新 list.json を反映
+              if (libContent.includes("componentDidMount () {")) {
+                libContent = libContent.replace(
+                  "componentDidMount () {",
+                  "componentDidMount () {\n        refreshDynamicCustomExtensions().then(() => this.forceUpdate());"
+                );
+              }
+              fs.writeFileSync(extLibContainerPath, libContent);
+            }
+
+            // エディタ起動直後にもバックグラウンドで list.json をプリロード
+            const renderGuiPath = path.resolve("src/playground/render-gui.jsx");
+            if (fs.existsSync(renderGuiPath)) {
+              let renderContent = fs.readFileSync(renderGuiPath, "utf8");
+              renderContent = `import { initDynamicExtensions } from "../lib/dynamic-custom-extensions.js";\ninitDynamicExtensions();\n` + renderContent;
+              fs.writeFileSync(renderGuiPath, renderContent);
+            }
+          '
+
+          NODE_ENV=production npm run build
+          # 出力されたすべてのHTML（editor, fullscreen, addons, embed, index等）を単一HTML化
+          for file in build/*.html; do
+            filename=$(basename "$file" .html)
+            inliner -m "$file" > "../dist-standalone/${filename}-standalone.html"
+          done
+
+      - name: Clone & Build TurboWarp Packager
+        run: |
+          git clone --depth 1 https://github.com/TurboWarp/packager.git
+          cd packager
+          npm ci
+          npm run build-standalone-prod
+          cp dist/standalone.html ../dist-standalone/packager-standalone.html
+
+      - name: Package everything into a single ZIP & Upload to Releases
+        run: |
+          cd dist-standalone
+          zip -r ../turbowarp-offline-suite.zip ./*
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest Standalone Build
+          files: |
+            turbowarp-offline-suite.zip
+            dist-standalone/*.html
+          prerelease: false
